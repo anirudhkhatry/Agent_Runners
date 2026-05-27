@@ -46,6 +46,11 @@ except ImportError:
     print("anthropic package not installed. Run: pip install anthropic")
     sys.exit(1)
 
+try:
+    import openai as openai_lib
+except ImportError:
+    openai_lib = None  # only required when --api openai
+
 sys.path.insert(0, str(Path(__file__).parent))
 from run_function_translation import (
     parse_function_id,
@@ -62,39 +67,80 @@ from run_function_translation import (
 # Constants
 # ---------------------------------------------------------------------------
 
-MODEL = "claude-opus-4-6"
+MODEL_ANTHROPIC = "claude-opus-4-6"
+MODEL_OPENAI = "gpt-5.4"
+MODEL = MODEL_ANTHROPIC  # default
 MAX_STEPS = 10
 TEST_MODULE_MARKER = "// __AGENT_GUARDRAIL_TESTS__"
 
-SYSTEM_PROMPT = """\
-You are a code migration agent specializing in C-to-Rust translation.
+# Per-tool descriptions used to build the system prompt dynamically.
+_TOOL_DESCRIPTIONS = {
+    "translate_function": (
+        "Submit a Rust translation. Checks that the code is syntactically valid "
+        "Rust (rustfmt). Does NOT do full type-checking. "
+        "Call this first, and again whenever you revise the translation."
+    ),
+    "generate_interface": (
+        "Generate and store a Rust function signature inferred from the C source. "
+        "The stored interface can be referenced when writing the full translation or tests."
+    ),
+    "type_check": (
+        "Splice the current translation into the real project and run cargo check. "
+        "Catches type errors, borrow checker violations, and lifetime issues that "
+        "syntax checking cannot detect."
+    ),
+    "generate_unit_tests": (
+        "Write #[test] or #[tokio::test] functions. Tests run inside the real project, "
+        "so all project types and utilities are available. "
+        "The first test run may take a minute while the build cache warms."
+    ),
+    "generate_property_tests": (
+        "Write proptest property tests. Same environment as generate_unit_tests."
+    ),
+    "submit": "Finalize the translation when you are satisfied.",
+}
 
-You will be given a C function along with the expected Rust function signature \
-and relevant Rust dependencies. Your goal is to produce a correct Rust \
-translation, verified by guardrails you choose.
+# Predefined ablation modes: maps mode name → frozenset of allowed tool names
+# (None means all tools are available)
+TOOL_MODES: dict[str, "frozenset[str] | None"] = {
+    "all":        None,
+    "none":       frozenset({"translate_function", "submit"}),
+    "unit_tests": frozenset({"translate_function", "generate_unit_tests", "submit"}),
+    "type_check": frozenset({"translate_function", "type_check", "submit"}),
+}
 
-Available tools:
-- translate_function: Submit a Rust translation. Checks that the code is \
-syntactically valid Rust (rustfmt). Does NOT do full type-checking. \
-Call this first, and again whenever you revise the translation.
-- generate_interface: Generate and store a Rust function signature inferred \
-from the C source. The stored interface can be referenced when writing the \
-full translation or tests.
-- type_check: Splice the current translation into the real project and run \
-cargo check. Catches type errors, borrow checker violations, and lifetime \
-issues that syntax checking cannot detect.
-- generate_unit_tests: Write #[test] or #[tokio::test] functions. Tests run \
-inside the real project, so all project types and utilities are available. \
-The first test run may take a minute while the build cache warms.
-- generate_property_tests: Write proptest property tests. Same environment \
-as generate_unit_tests.
-- submit: Finalize the translation when you are satisfied.
+# Canonical tool ordering (keeps system prompt consistent with tool list)
+_TOOL_ORDER = [
+    "translate_function", "generate_interface", "type_check",
+    "generate_unit_tests", "generate_property_tests", "submit",
+]
 
-Guidelines:
-1. Choose guardrails based on the function's complexity and your confidence.
-2. If a guardrail fails, revise the translation and call translate_function again.
-3. Call submit once you are confident the translation is correct.\
-"""
+
+def _filter_tools(tools: list[dict], mode: str) -> list[dict]:
+    allowed = TOOL_MODES[mode]
+    if allowed is None:
+        return tools
+    return [t for t in tools if t["name"] in allowed]
+
+
+def _build_system_prompt(active_tools: list[dict]) -> str:
+    active_names = {t["name"] for t in active_tools}
+    tool_lines = "\n".join(
+        f"- {name}: {_TOOL_DESCRIPTIONS[name]}"
+        for name in _TOOL_ORDER
+        if name in active_names
+    )
+    return (
+        "You are a code migration agent specializing in C-to-Rust translation.\n\n"
+        "You will be given a C function along with the expected Rust function signature "
+        "and relevant Rust dependencies. Your goal is to produce a correct Rust "
+        "translation, verified by guardrails you choose.\n\n"
+        f"Available tools:\n{tool_lines}\n\n"
+        "Guidelines:\n"
+        "1. Choose guardrails based on the function's complexity and your confidence.\n"
+        "2. If a guardrail fails, revise the translation and call translate_function again.\n"
+        "3. Call submit once you are confident the translation is correct."
+    )
 
 # ---------------------------------------------------------------------------
 # Tool schemas
@@ -316,12 +362,13 @@ def _run_project_tests(
 
 
 class AgentSession:
-    def __init__(self, repo_path: Path, function_id: str):
+    def __init__(self, repo_path: Path, function_id: str, source_lang: str = "c"):
         self.repo_path = repo_path
         self.function_id = function_id
+        self.source_lang = source_lang
 
-        self.c_func, self.rust_func_full = load_function_pair(repo_path, function_id)
-        self.deps_body, self.imports = load_dependencies(repo_path, function_id)
+        self.source_func, self.rust_func_full = load_function_pair(repo_path, function_id, source_lang)
+        self.deps_body, self.imports = load_dependencies(repo_path, function_id, source_lang)
         self.rust_signature = extract_rust_signature(self.rust_func_full)
         self.function_name = extract_function_name(self.rust_signature)
 
@@ -450,15 +497,16 @@ def execute_tool(name: str, inputs: dict, session: AgentSession) -> str:
 
 
 def build_task_message(session: AgentSession) -> str:
+    lang = session.source_lang.upper()
     return (
         "Here is your translation task.\n\n"
-        f"<C function>\n{session.c_func}\n</C function>\n\n"
+        f"<{lang} function>\n{session.source_func}\n</{lang} function>\n\n"
         "<Rust function dependencies and data type declarations>\n"
         f"{session.deps_body}\n"
         "</Rust function dependencies and data type declarations>\n\n"
         f"<Rust function dependency libraries>\n{session.imports}\n"
         "</Rust function dependency libraries>\n\n"
-        "Translate the C function to Rust. Use the tools available to verify "
+        "Translate the C function to Rust. Use the tools available to guide and verify "
         "the translation. Call submit when you are satisfied."
     )
 
@@ -468,7 +516,11 @@ def run_agent(
     client: anthropic.Anthropic,
     model: str,
     max_steps: int,
+    active_tools: list[dict] | None = None,
 ) -> None:
+    if active_tools is None:
+        active_tools = TOOLS
+    system_prompt = _build_system_prompt(active_tools)
     messages: list[dict] = [{"role": "user", "content": build_task_message(session)}]
 
     for step in range(1, max_steps + 1):
@@ -477,8 +529,8 @@ def run_agent(
         response = client.messages.create(
             model=model,
             max_tokens=4096,
-            system=SYSTEM_PROMPT,
-            tools=TOOLS,
+            system=system_prompt,
+            tools=active_tools,
             messages=messages,
         )
 
@@ -540,13 +592,132 @@ def run_agent(
 
 
 # ---------------------------------------------------------------------------
+# OpenAI agent loop
+# ---------------------------------------------------------------------------
+
+
+def _to_openai_tools(tools: list[dict]) -> list[dict]:
+    """Convert Anthropic tool schemas to OpenAI function-calling format."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["input_schema"],
+            },
+        }
+        for t in tools
+    ]
+
+
+def run_agent_openai(
+    session: AgentSession,
+    client: "openai_lib.OpenAI",
+    model: str,
+    max_steps: int,
+    active_tools: list[dict] | None = None,
+) -> None:
+    if active_tools is None:
+        active_tools = TOOLS
+    tools_oai = _to_openai_tools(active_tools)
+    system_prompt = _build_system_prompt(active_tools)
+    messages: list[dict] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": build_task_message(session)},
+    ]
+
+    for step in range(1, max_steps + 1):
+        print(f"[STEP {step}] Calling API...", flush=True)
+
+        response = client.chat.completions.create(
+            model=model,
+            tools=tools_oai,
+            messages=messages,
+            parallel_tool_calls=False,
+        )
+
+        session.total_input_tokens += response.usage.prompt_tokens
+        session.total_output_tokens += response.usage.completion_tokens
+
+        choice = response.choices[0]
+
+        if choice.finish_reason == "stop":
+            print("[DONE] Agent finished without calling submit.", flush=True)
+            break
+
+        msg = choice.message
+        reasoning = msg.content or ""
+
+        # Build the assistant message dict for history
+        asst_entry: dict = {"role": "assistant", "content": msg.content}
+        if msg.tool_calls:
+            asst_entry["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                }
+                for tc in msg.tool_calls
+            ]
+        messages.append(asst_entry)
+
+        tool_results = []
+        for tc in msg.tool_calls or []:
+            name = tc.function.name
+            inputs = json.loads(tc.function.arguments)
+
+            print(f"[TOOL]  {name}", flush=True)
+
+            session.tool_calls_log.append(
+                {
+                    "step": step,
+                    "tool": name,
+                    "inputs": inputs,
+                    "agent_reasoning": reasoning,
+                    "timestamp": time.time(),
+                    "result": None,
+                    "duration_s": None,
+                }
+            )
+
+            result_text = execute_tool(name, inputs, session)
+            print(f"        → {result_text[:120].replace(chr(10), ' ')}", flush=True)
+
+            tool_results.append(
+                {"role": "tool", "tool_call_id": tc.id, "content": result_text}
+            )
+
+            if session.done:
+                break
+
+        messages.extend(tool_results)
+
+        if session.done:
+            print("[DONE] Agent submitted a translation.", flush=True)
+            break
+    else:
+        print(f"[STOPPED] Reached max_steps={max_steps}.", flush=True)
+
+
+# ---------------------------------------------------------------------------
 # Cost estimation
 # ---------------------------------------------------------------------------
 
 _PRICING_PER_1M = {
+    # Anthropic
     "claude-opus-4-6":           {"input": 5.00,  "output": 25.00},
     "claude-sonnet-4-6":         {"input": 3.00,  "output": 15.00},
     "claude-haiku-4-5-20251001": {"input": 1.00,  "output":  5.00},
+    # OpenAI
+    "gpt-5.4": {
+        "input": 2.50,
+        "output": 15.00,
+    },
+    "gpt-5.3-codex": {
+        "input": 1.75,
+        "output": 14.00,
+    },
 }
 
 
@@ -561,22 +732,30 @@ def _estimate_cost(model: str, in_tok: int, out_tok: int) -> float:
 # Entry point
 # ---------------------------------------------------------------------------
 
-def run_one(fid: str, repo_path: Path, output_dir: Path, client: anthropic.Anthropic, model: str, max_steps: int) -> dict:
+def run_one(fid: str, repo_path: Path, output_dir: Path, client, model: str,
+            max_steps: int, source_lang: str = "c", api: str = "anthropic",
+            tools_mode: str = "all") -> dict:
     """Run the agent on a single function. Returns a result summary dict."""
     print(f"\n{'='*70}", flush=True)
     print(f"[LOAD] {fid}", flush=True)
-    session = AgentSession(repo_path, fid)
+    session = AgentSession(repo_path, fid, source_lang)
     print(f"[LOAD] Function : {session.function_name}", flush=True)
     print(f"[LOAD] Source   : {session.source_file}", flush=True)
+    print(f"[LOAD] Tools    : {tools_mode}", flush=True)
 
     (output_dir / f"{fid}_ground_truth.rs").write_text(
         session.rust_func_full, encoding="utf-8"
     )
 
+    active_tools = _filter_tools(TOOLS, tools_mode)
+
     # --- Run ----------------------------------------------------------------
     start = time.time()
     try:
-        run_agent(session, client, model, max_steps)
+        if api == "openai":
+            run_agent_openai(session, client, model, max_steps, active_tools)
+        else:
+            run_agent(session, client, model, max_steps, active_tools)
     finally:
         session.restore_source()
 
@@ -610,7 +789,10 @@ def run_one(fid: str, repo_path: Path, output_dir: Path, client: anthropic.Anthr
     summary = {
         "function_id": fid,
         "function_name": session.function_name,
+        "source_lang": source_lang,
+        "api": api,
         "model": model,
+        "tools_mode": tools_mode,
         "elapsed_s": round(elapsed, 1),
         "num_steps": len(session.tool_calls_log),
         "submitted": session.done,
@@ -636,16 +818,22 @@ def run_one(fid: str, repo_path: Path, output_dir: Path, client: anthropic.Anthr
     return summary
 
 
-def _list_all_function_ids(repo_path: Path) -> list[str]:
+EXCLUDED_PROJECTS = {"incubator-milagro-crypto"}
+
+def _list_all_function_ids(repo_path: Path, source_lang: str = "c") -> list[str]:
     pairs_dir = repo_path / "Evaluate" / "function_pair_with_identical_functionality"
-    return [p.stem for p in pairs_dir.rglob("*.txt") if p.parent.name == "rust__c"]
+    return [
+        p.stem for p in pairs_dir.rglob("*.txt")
+        if p.parent.name == f"rust__{source_lang}"
+        and p.parent.parent.name not in EXCLUDED_PROJECTS
+    ]
 
 
 if __name__ == "__main__":
     import random
 
     parser = argparse.ArgumentParser(
-        description="Agentic C→Rust translation with guardrail tools (Anthropic API)."
+        description="Agentic C→Rust translation with guardrail tools."
     )
     parser.add_argument("--repo_path", required=True)
     group = parser.add_mutually_exclusive_group(required=True)
@@ -658,21 +846,48 @@ if __name__ == "__main__":
         help="Run N randomly sampled functions from the benchmark.",
     )
     parser.add_argument("--seed", type=int, default=None, help="Random seed for --n sampling.")
-    parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--source_lang", default="c", choices=["c", "java", "python"],
+                        help="Source language of the function pairs (default: c).")
+    parser.add_argument("--api", default="anthropic", choices=["anthropic", "openai"],
+                        help="Which LLM API to use (default: anthropic).")
+    parser.add_argument("--model", default=None,
+                        help="Model name. Defaults to claude-opus-4-6 (anthropic) or codex-mini-latest (openai).")
+    parser.add_argument(
+        "--tools", default="all", choices=list(TOOL_MODES),
+        help=(
+            "Ablation mode controlling which guardrail tools the agent may use. "
+            "'all' = all tools (default); "
+            "'none' = translate_function + submit only; "
+            "'unit_tests' = translate_function + generate_unit_tests + submit; "
+            "'type_check' = translate_function + type_check + submit."
+        ),
+    )
     parser.add_argument("--max_steps", type=int, default=MAX_STEPS)
     parser.add_argument("--output_dir", default="./guardrail_results")
     args = parser.parse_args()
 
-    # --- Auth ---------------------------------------------------------------
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        print("No API key. Set ANTHROPIC_API_KEY.", file=sys.stderr)
-        sys.exit(1)
+    # --- Default model per API ----------------------------------------------
+    if args.model is None:
+        args.model = MODEL_OPENAI if args.api == "openai" else MODEL_ANTHROPIC
 
-    base_url = os.environ.get("ANTHROPIC_BASE_URL")
-    client = anthropic.Anthropic(
-        api_key=os.environ["ANTHROPIC_API_KEY"],
-        **({"base_url": base_url} if base_url else {}),
-    )
+    # --- Auth + client ------------------------------------------------------
+    if args.api == "openai":
+        if openai_lib is None:
+            print("openai package not installed. Run: pip install openai", file=sys.stderr)
+            sys.exit(1)
+        if not os.environ.get("OPENAI_API_KEY"):
+            print("No API key. Set OPENAI_API_KEY.", file=sys.stderr)
+            sys.exit(1)
+        client = openai_lib.OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+    else:
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            print("No API key. Set ANTHROPIC_API_KEY.", file=sys.stderr)
+            sys.exit(1)
+        base_url = os.environ.get("ANTHROPIC_BASE_URL")
+        client = anthropic.Anthropic(
+            api_key=os.environ["ANTHROPIC_API_KEY"],
+            **({"base_url": base_url} if base_url else {}),
+        )
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -681,10 +896,10 @@ if __name__ == "__main__":
     if args.function_ids:
         function_ids = args.function_ids
     else:
-        all_ids = _list_all_function_ids(repo_path)
+        all_ids = _list_all_function_ids(repo_path, args.source_lang)
         rng = random.Random(args.seed)
         function_ids = rng.sample(all_ids, min(args.n, len(all_ids)))
-        print(f"[SAMPLE] Sampled {len(function_ids)} functions (seed={args.seed})", flush=True)
+        print(f"[SAMPLE] Sampled {len(function_ids)} functions (source_lang={args.source_lang}, seed={args.seed})", flush=True)
         for fid in function_ids:
             print(f"         {fid}", flush=True)
 
@@ -692,7 +907,7 @@ if __name__ == "__main__":
     results = []
     for fid in function_ids:
         try:
-            result = run_one(fid, repo_path, output_dir, client, args.model, args.max_steps)
+            result = run_one(fid, repo_path, output_dir, client, args.model, args.max_steps, args.source_lang, args.api, args.tools)
             results.append(result)
         except Exception as e:
             print(f"[ERROR] {fid}: {e}", flush=True)

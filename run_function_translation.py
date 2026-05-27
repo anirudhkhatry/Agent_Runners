@@ -88,16 +88,16 @@ def parse_function_id(function_id: str) -> dict:
 # Loading benchmark data
 # ---------------------------------------------------------------------------
 
-def load_function_pair(repo_path: Path, function_id: str) -> tuple[str, str]:
-    """Return (c_function, rust_function_full) for the given function ID.
+def load_function_pair(repo_path: Path, function_id: str, source_lang: str = "c") -> tuple[str, str]:
+    """Return (source_function, rust_function_full) for the given function ID.
 
     Files are under:
-        Evaluate/function_pair_with_identical_functionality/<project>/rust__c/
+        Evaluate/function_pair_with_identical_functionality/<project>/rust__<source_lang>/
 
     File format:
         <function>...Rust function...</function>
         ------
-        <function>...C function...</function>
+        <function>...source function...</function>
     """
     info = parse_function_id(function_id)
     pair_file = (
@@ -105,7 +105,7 @@ def load_function_pair(repo_path: Path, function_id: str) -> tuple[str, str]:
         / "Evaluate"
         / "function_pair_with_identical_functionality"
         / info["project"]
-        / f"{info['lang']}__c"
+        / f"{info['lang']}__{source_lang}"
         / f"{function_id}.txt"
     )
     if not pair_file.exists():
@@ -131,11 +131,11 @@ def load_function_pair(repo_path: Path, function_id: str) -> tuple[str, str]:
     return c_func, rust_func
 
 
-def load_dependencies(repo_path: Path, function_id: str) -> tuple[str, str]:
+def load_dependencies(repo_path: Path, function_id: str, source_lang: str = "c") -> tuple[str, str]:
     """Return (deps_body, imports) for the given function ID.
 
     Files are under:
-        Evaluate/related_functions_and_datatypes_and_import/<project>/rust__c/rust/
+        Evaluate/related_functions_and_datatypes_and_import/<project>/rust__<source_lang>/rust/
 
     File format:
         ...related functions and type declarations...
@@ -148,7 +148,7 @@ def load_dependencies(repo_path: Path, function_id: str) -> tuple[str, str]:
         / "Evaluate"
         / "related_functions_and_datatypes_and_import"
         / info["project"]
-        / f"{info['lang']}__c"
+        / f"{info['lang']}__{source_lang}"
         / info["lang"]
         / f"{function_id}.txt"
     )
@@ -462,23 +462,38 @@ def extract_translated_function(result_text: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 def find_source_file(repo_path: Path, function_id: str) -> Path:
-    """Return the path to the Rust source file that contains the target function."""
+    """Return the path to the Rust source file that contains the target function.
+
+    The function ID encodes the path relative to the project's rust/ root.
+    e.g. 'projects__iceberg__rust__crates__iceberg__src__scan__.rs__function__7'
+    → rust/crates/iceberg/src/scan.rs
+
+    For some projects (e.g. deltachat-core) the src/ prefix is omitted from the
+    ID, so we fall back to prepending src/ if the direct path doesn't exist.
+    """
     info = parse_function_id(function_id)
-    candidate = (
-        repo_path
-        / "Evaluate"
-        / "projects"
-        / info["project"]
-        / info["lang"]
-        / "src"
-        / f"{info['module']}.rs"
+    parts = function_id.split("__")
+    # Find the '.rs' sentinel — everything between lang (index 2) and '.rs' is the path
+    rs_index = next(i for i, p in enumerate(parts) if p == ".rs")
+    path_components = parts[3:rs_index]  # e.g. ['crates', 'iceberg', 'src', 'scan']
+    filename = path_components[-1] + ".rs"
+    subdirs = path_components[:-1]
+
+    project_root = repo_path / "Evaluate" / "projects" / info["project"] / info["lang"]
+
+    # Try the path as encoded in the ID
+    candidate = project_root.joinpath(*subdirs) / filename
+    if candidate.exists():
+        return candidate
+
+    # Fallback: prepend src/ (for IDs that omit it, e.g. deltachat-core)
+    candidate_src = project_root / "src" / candidate.relative_to(project_root)
+    if candidate_src.exists():
+        return candidate_src
+
+    raise FileNotFoundError(
+        f"Source file not found: tried\n  {candidate}\n  {candidate_src}"
     )
-    if not candidate.exists():
-        raise FileNotFoundError(
-            f"Source file not found: {candidate}\n"
-            "If the module lives in a subdirectory of src/, please locate it manually."
-        )
-    return candidate
 
 
 def replace_function_in_source(
